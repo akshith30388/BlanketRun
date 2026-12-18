@@ -1,0 +1,154 @@
+﻿AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Blanket Run winter relief logistics API (demo identity tokens)
+
+Parameters:
+  FrontendOrigin:
+    Type: String
+    Default: http://localhost:5173
+    Description: Exact allowed CORS origin for the frontend (e.g. Amplify URL).
+  EnvironmentName:
+    Type: String
+    Default: demo
+    AllowedValues: [demo, staging, prod]
+    Description: Environment suffix for DynamoDB tables and stack resources.
+  DemoMode:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enables coordinator-only /demo/seed and /demo/reset routes when set to true.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [7, 14, 30, 60, 90]
+    Description: CloudWatch Logs retention period for the API Lambda function.
+
+Conditions:
+  IsDemoMode: !Equals [!Ref DemoMode, 'true']
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        TABLE_PREFIX: !Sub 'blanket-run-${EnvironmentName}-'
+        CORS_ORIGIN: !Ref FrontendOrigin
+        DEMO_MODE: !Ref DemoMode
+
+Resources:
+  BlanketRunApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: v1
+      CorsConfiguration:
+        AllowOrigins: [!Ref FrontendOrigin]
+        AllowHeaders: [content-type, x-demo-token]
+        AllowMethods: [GET, POST, PATCH, OPTIONS]
+
+  BlanketRunLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${BlanketRunFunction}'
+      RetentionInDays: !Ref LogRetentionDays
+
+  BlanketRunFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: src.handler.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Scan
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:TransactWriteItems
+              Resource:
+                - !GetAtt InventoryLots.Arn
+                - !GetAtt ShelterRequests.Arn
+                - !GetAtt PickupTasks.Arn
+                - !GetAtt Deliveries.Arn
+                - !GetAtt Allocations.Arn
+                - !GetAtt AuditEvents.Arn
+        - !If
+          - IsDemoMode
+          - Statement:
+              - Effect: Allow
+                # Granted strictly when DemoMode=true so /demo/reset can clear demo tables.
+                Action:
+                  - dynamodb:DeleteItem
+                Resource:
+                  - !GetAtt InventoryLots.Arn
+                  - !GetAtt ShelterRequests.Arn
+                  - !GetAtt PickupTasks.Arn
+                  - !GetAtt Deliveries.Arn
+                  - !GetAtt Allocations.Arn
+                  - !GetAtt AuditEvents.Arn
+          - !Ref 'AWS::NoValue'
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /{proxy+}
+            Method: ANY
+
+  InventoryLots:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'blanket-run-${EnvironmentName}-inventory-lots'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: lotId, AttributeType: S}]
+      KeySchema: [{AttributeName: lotId, KeyType: HASH}]
+
+  ShelterRequests:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'blanket-run-${EnvironmentName}-shelter-requests'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: requestId, AttributeType: S}]
+      KeySchema: [{AttributeName: requestId, KeyType: HASH}]
+
+  PickupTasks:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'blanket-run-${EnvironmentName}-pickup-tasks'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: taskId, AttributeType: S}]
+      KeySchema: [{AttributeName: taskId, KeyType: HASH}]
+
+  Deliveries:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'blanket-run-${EnvironmentName}-deliveries'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: deliveryId, AttributeType: S}]
+      KeySchema: [{AttributeName: deliveryId, KeyType: HASH}]
+
+  Allocations:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'blanket-run-${EnvironmentName}-allocations'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: allocationId, AttributeType: S}]
+      KeySchema: [{AttributeName: allocationId, KeyType: HASH}]
+
+  AuditEvents:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'blanket-run-${EnvironmentName}-audit-events'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: eventId, AttributeType: S}]
+      KeySchema: [{AttributeName: eventId, KeyType: HASH}]
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the deployed Blanket Run HTTP API.
+    Value: !Sub 'https://${BlanketRunApi}.execute-api.${AWS::Region}.amazonaws.com/v1'
+  TablePrefix:
+    Description: DynamoDB table name prefix for this environment.
+    Value: !Sub 'blanket-run-${EnvironmentName}-'

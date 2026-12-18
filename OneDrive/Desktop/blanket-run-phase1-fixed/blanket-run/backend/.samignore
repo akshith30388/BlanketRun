@@ -1,0 +1,7 @@
+tests/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+dev_server.py
+requirements-dev.txt
+.env*
