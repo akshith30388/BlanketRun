@@ -1,12 +1,17 @@
 node_modules/
 dist/
 .venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
 .env
 .env.*
 !.env.example
+.aws/
 .aws-sam/
 .DS_Store
 coverage/
 *.tsbuildinfo
+*.pem
+*.key
