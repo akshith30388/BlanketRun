@@ -41,7 +41,7 @@ def uid(prefix):
 
 
 def output(code, data):
-    return {'statusCode': code, 'headers': {'content-type': 'application/json', 'access-control-allow-origin': ORIGIN, 'access-control-allow-headers': 'content-type,x-demo-token', 'access-control-allow-methods': 'GET,POST,PATCH,OPTIONS'}, 'body': json.dumps(data, default=lambda x: int(x) if isinstance(x, Decimal) and x % 1 == 0 else float(x))}
+    return {'statusCode': code, 'headers': {'content-type': 'application/json', 'access-control-allow-origin': ORIGIN, 'access-control-allow-headers': 'authorization,content-type,x-demo-token', 'access-control-allow-methods': 'GET,POST,PATCH,OPTIONS'}, 'body': json.dumps(data, default=lambda x: int(x) if isinstance(x, Decimal) and x % 1 == 0 else float(x))}
 
 
 class ApiError(Exception):
@@ -75,12 +75,109 @@ def get(name, key, value):
     return item
 
 
+def demo_mode_enabled():
+    return (
+        os.getenv('DEMO_MODE', 'false').lower() == 'true'
+        and os.getenv('ENVIRONMENT_NAME') == 'demo'
+    )
+
+
+def validate_runtime_configuration():
+    if (
+        os.getenv('DEMO_MODE', 'false').lower() == 'true'
+        and os.getenv('ENVIRONMENT_NAME') != 'demo'
+    ):
+        raise ApiError(503, 'Demo mode is only allowed in the demo environment')
+    if not demo_mode_enabled() and not os.getenv('COGNITO_APP_CLIENT_ID'):
+        raise ApiError(503, 'Cognito client configuration is missing')
+
+
+def audit_item(kind, entity, actor_id, timestamp=None, **extra):
+    item = {
+        'eventId': uid('EV'),
+        'eventType': kind,
+        'entityId': entity,
+        'actorId': actor_id,
+        'timestamp': timestamp or now(),
+    }
+    item.update(extra)
+    return item
+
+
+def audit_put(item):
+    return {'Put': {'TableName': PREFIX + 'audit-events', 'Item': item}}
+
+
+def audit_transaction(kind, entity, actor_id, timestamp=None, **extra):
+    return audit_put(audit_item(kind, entity, actor_id, timestamp, **extra))
+
+
+def actor_id(actor):
+    return actor.get('subject', actor['id'])
+
+
 def actor(event):
+    request_context = event.get('requestContext') or {}
+    jwt = (request_context.get('authorizer') or {}).get('jwt')
+    if jwt is not None:
+        claims = jwt.get('claims')
+        require(
+            isinstance(claims, dict)
+            and isinstance(claims.get('sub'), str)
+            and claims.get('token_use') == 'access'
+            and claims.get('client_id') == os.getenv('COGNITO_APP_CLIENT_ID'),
+            401,
+            'Invalid authenticated identity',
+        )
+        groups = claims.get('cognito:groups', [])
+        if isinstance(groups, str):
+            try:
+                groups = json.loads(groups)
+            except json.JSONDecodeError:
+                groups = [groups]
+        require(isinstance(groups, list), 403, 'An application role is required')
+        group_roles = {
+            'Coordinator': 'coordinator',
+            'CollectionCentre': 'collection-centre',
+            'Shelter': 'shelter',
+            'Volunteer': 'volunteer',
+        }
+        roles = {group_roles[group] for group in groups if isinstance(group, str) and group in group_roles}
+        require(len(roles) == 1, 403, 'Assign exactly one application role to this account')
+        role = roles.pop()
+        mapping = table('organization-mappings').get_item(
+            Key={'userSub': claims['sub']},
+            ConsistentRead=True,
+        ).get('Item')
+        require(
+            mapping is not None
+            and mapping.get('active') is True
+            and mapping.get('role') == role
+            and isinstance(mapping.get('organizationId'), str)
+            and mapping['organizationId'],
+            403,
+            'Your account is not linked to an active organization for this role',
+        )
+        return {
+            'role': role,
+            'id': mapping['organizationId'],
+            'subject': claims['sub'],
+            'demo': False,
+        }
+
+    require(demo_mode_enabled(), 401, 'Sign in to continue')
     token = (event.get('headers') or {}).get('x-demo-token') or (event.get('headers') or {}).get('X-Demo-Token')
-    identities = {'coordinator-demo': ('coordinator', 'CO-001'), 'shelter-hope-demo': ('shelter', 'SH-001'), 'shelter-haven-demo': ('shelter', 'SH-002'), 'volunteer-ava-demo': ('volunteer', 'VO-001'), 'volunteer-raj-demo': ('volunteer', 'VO-002')}
+    identities = {
+        'coordinator-demo': ('coordinator', 'CO-001'),
+        'collection-centre-demo': ('collection-centre', 'CP-001'),
+        'shelter-hope-demo': ('shelter', 'SH-001'),
+        'shelter-haven-demo': ('shelter', 'SH-002'),
+        'volunteer-ava-demo': ('volunteer', 'VO-001'),
+        'volunteer-raj-demo': ('volunteer', 'VO-002'),
+    }
     require(token in identities, 401, 'Choose a demo identity')
     role, aid = identities[token]
-    return {'role': role, 'id': aid}
+    return {'role': role, 'id': aid, 'demo': True}
 
 
 def allow(a, *roles):
@@ -89,12 +186,6 @@ def allow(a, *roles):
 
 def owned(a, shelter_id):
     require(a['role'] == 'coordinator' or a['id'] == shelter_id, 403, 'Record belongs to another shelter')
-
-
-def event_record(kind, entity, actor_id, **extra):
-    item = {'eventId': uid('EV'), 'eventType': kind, 'entityId': entity, 'actorId': actor_id, 'timestamp': now()}
-    item.update(extra)
-    table('audit-events').put_item(Item=item)
 
 
 def conditional_error(exc):
@@ -119,31 +210,65 @@ def request_progress(request):
 
 
 def inventory(a):
-    allow(a, 'coordinator', 'shelter')
-    return output(200, {'items': scan('inventory-lots')})
+    allow(a, 'coordinator', 'collection-centre')
+    items = scan('inventory-lots')
+    if a['role'] == 'collection-centre':
+        items = [item for item in items if item['collectionPointId'] == a['id']]
+    return output(200, {'items': items})
 
 
 def donation(a, body):
-    allow(a, 'coordinator')
+    require(a['role'] == 'collection-centre' or (a['demo'] and a['role'] == 'coordinator'), 403, 'Only collection centres can register donations')
     quantity = integer(body.get('quantity'), 'quantity', 1)
     require(body.get('itemType') in ('BLANKET', 'JACKET'), 400, 'Choose blanket or jacket')
-    require(body.get('collectionPointId') in ('CP-001', 'CP-002'), 400, 'Unknown collection point')
-    lot = {'lotId': uid('LOT'), 'collectionPointId': body['collectionPointId'], 'itemType': body['itemType'], 'registeredQty': quantity, 'physicalQty': 0, 'reservedQty': 0, 'availableQty': 0, 'condition': 'UNVERIFIED', 'status': 'REGISTERED', 'version': 1, 'createdAt': now()}
-    table('inventory-lots').put_item(Item=lot)
-    event_record('DONATION_REGISTERED', lot['lotId'], a['id'], quantity=quantity)
+    if a['demo'] and a['role'] == 'coordinator':
+        require(body.get('collectionPointId') in ('CP-001', 'CP-002'), 400, 'Unknown collection point')
+        collection_point_id = body['collectionPointId']
+    else:
+        collection_point_id = a['id']
+    lot = {'lotId': uid('LOT'), 'collectionPointId': collection_point_id, 'itemType': body['itemType'], 'registeredQty': quantity, 'physicalQty': 0, 'reservedQty': 0, 'availableQty': 0, 'condition': 'UNVERIFIED', 'status': 'REGISTERED', 'version': 1, 'createdAt': now()}
+    timestamp = lot['createdAt']
+    try:
+        db().meta.client.transact_write_items(TransactItems=[
+            {'Put': {'TableName': PREFIX + 'inventory-lots', 'Item': lot}},
+            audit_transaction('DONATION_REGISTERED', lot['lotId'], actor_id(a), timestamp, quantity=quantity),
+        ])
+    except ClientError as exc:
+        conditional_error(exc)
     return output(201, lot)
 
 
 def verify(a, lot_id, body):
-    allow(a, 'coordinator')
+    require(a['role'] == 'collection-centre' or (a['demo'] and a['role'] == 'coordinator'), 403, 'Only collection centres can verify donations')
+    lot = get('inventory-lots', 'lotId', lot_id)
+    if a['role'] == 'collection-centre':
+        require(lot['collectionPointId'] == a['id'], 403, 'Lot belongs to another collection centre')
     qty = integer(body.get('quantity'), 'quantity', 1)
+    require(qty <= int(lot['registeredQty']), 422, 'Verified quantity exceeds registered quantity')
     require(body.get('condition') in ('GOOD', 'FAIR'), 400, 'Condition must be GOOD or FAIR')
     try:
-        result = table('inventory-lots').update_item(Key={'lotId': lot_id}, ConditionExpression=Attr('status').eq('REGISTERED'), UpdateExpression='SET physicalQty=:q, availableQty=:q, #condition=:c, #status=:s, verifiedAt=:t ADD version :one', ExpressionAttributeNames={'#condition': 'condition', '#status': 'status'}, ExpressionAttributeValues={':q': qty, ':c': body['condition'], ':s': 'VERIFIED', ':t': now(), ':one': 1}, ReturnValues='ALL_NEW')
+        timestamp = now()
+        db().meta.client.transact_write_items(TransactItems=[
+            {'Update': {
+                'TableName': PREFIX + 'inventory-lots',
+                'Key': {'lotId': lot_id},
+                'ConditionExpression': '#status = :registered',
+                'UpdateExpression': 'SET physicalQty=:q, availableQty=:q, #condition=:c, #status=:verified, verifiedAt=:t ADD version :one',
+                'ExpressionAttributeNames': {'#condition': 'condition', '#status': 'status'},
+                'ExpressionAttributeValues': {
+                    ':q': qty,
+                    ':c': body['condition'],
+                    ':registered': 'REGISTERED',
+                    ':verified': 'VERIFIED',
+                    ':t': timestamp,
+                    ':one': 1,
+                },
+            }},
+            audit_transaction('DONATION_VERIFIED', lot_id, actor_id(a), timestamp, quantity=qty),
+        ])
     except ClientError as exc:
         conditional_error(exc)
-    event_record('DONATION_VERIFIED', lot_id, a['id'], quantity=qty)
-    return output(200, result['Attributes'])
+    return output(200, get('inventory-lots', 'lotId', lot_id))
 
 
 def create_request(a, body):
@@ -152,8 +277,13 @@ def create_request(a, body):
     require(body.get('itemType') in ('BLANKET', 'JACKET'), 400, 'Choose blanket or jacket')
     require(body.get('priority', 'NORMAL') in ('NORMAL', 'URGENT'), 400, 'Invalid priority')
     item = {'requestId': uid('REQ'), 'shelterId': a['id'], 'itemType': body['itemType'], 'quantity': qty, 'priority': body.get('priority', 'NORMAL'), 'deadline': str(body.get('deadline', '')), 'notes': str(body.get('notes', ''))[:500], 'status': 'ACTIVE', 'version': 1, 'createdAt': now(), 'updatedAt': now()}
-    table('shelter-requests').put_item(Item=item)
-    event_record('REQUEST_CREATED', item['requestId'], a['id'], quantity=qty)
+    try:
+        db().meta.client.transact_write_items(TransactItems=[
+            {'Put': {'TableName': PREFIX + 'shelter-requests', 'Item': item}},
+            audit_transaction('REQUEST_CREATED', item['requestId'], actor_id(a), item['createdAt'], quantity=qty),
+        ])
+    except ClientError as exc:
+        conditional_error(exc)
     return output(201, item)
 
 
@@ -171,13 +301,33 @@ def edit_request(a, rid, body):
     qty = integer(body.get('quantity'), 'quantity', 0)
     version = integer(body.get('expectedVersion'), 'expectedVersion', 1)
     require(version == int(request['version']), 409, 'Request changed. Refresh and retry')
+    progress_before = request_progress(request)
+    surplus = max(0, progress_before['accepted'] + progress_before['inTransit'] - qty)
     try:
-        result = table('shelter-requests').update_item(Key={'requestId': rid}, ConditionExpression=Attr('version').eq(version), UpdateExpression='SET quantity=:q, updatedAt=:t ADD version :one', ExpressionAttributeValues={':q': qty, ':t': now(), ':one': 1}, ReturnValues='ALL_NEW')
+        timestamp = now()
+        db().meta.client.transact_write_items(TransactItems=[
+            {'Update': {
+                'TableName': PREFIX + 'shelter-requests',
+                'Key': {'requestId': rid},
+                'ConditionExpression': 'version = :v',
+                'UpdateExpression': 'SET quantity=:q, updatedAt=:t ADD version :one',
+                'ExpressionAttributeValues': {':v': version, ':q': qty, ':t': timestamp, ':one': 1},
+            }},
+            audit_transaction(
+                'REQUEST_CHANGED',
+                rid,
+                actor_id(a),
+                timestamp,
+                oldQuantity=request['quantity'],
+                quantity=qty,
+                version=version + 1,
+                surplus=surplus,
+            ),
+        ])
     except ClientError as exc:
         conditional_error(exc)
-    changed = result['Attributes']
+    changed = get('shelter-requests', 'requestId', rid)
     progress = request_progress(changed)
-    event_record('REQUEST_CHANGED', rid, a['id'], oldQuantity=request['quantity'], quantity=qty, version=changed['version'], surplus=progress['surplus'])
     return output(200, {**changed, 'progress': progress, 'needsCoordinatorResolution': progress['surplus'] > 0 or progress['reserved'] > max(0, qty - progress['accepted'] - progress['inTransit'])})
 
 
@@ -187,12 +337,15 @@ def matches(a, rid):
     progress = request_progress(request)
     remaining = max(0, int(request['quantity']) - progress['accepted'] - progress['inTransit'] - progress['reserved'])
     distances = {'SH-001': {'CP-001': 3, 'CP-002': 7}, 'SH-002': {'CP-001': 8, 'CP-002': 4}}
-    lots = sorted((x for x in scan('inventory-lots') if x['status'] == 'VERIFIED' and x['itemType'] == request['itemType'] and int(x['availableQty']) > 0 and x['condition'] in ('GOOD', 'FAIR')), key=lambda x: (distances[request['shelterId']][x['collectionPointId']], x['lotId']))
+    def distance(lot):
+        return distances.get(request['shelterId'], {}).get(lot['collectionPointId'])
+    lots = sorted((x for x in scan('inventory-lots') if x['status'] == 'VERIFIED' and x['itemType'] == request['itemType'] and int(x['availableQty']) > 0 and x['condition'] in ('GOOD', 'FAIR')), key=lambda x: (distance(x) is None, distance(x) or 0, x['lotId']))
     proposals = []
     for lot in lots:
         qty = min(remaining, int(lot['availableQty']))
         if qty:
-            proposals.append({'lotId': lot['lotId'], 'quantity': qty, 'distanceKm': distances[request['shelterId']][lot['collectionPointId']], 'distanceSource': 'synthetic demo locations'})
+            distance_km = distance(lot)
+            proposals.append({'lotId': lot['lotId'], 'quantity': qty, 'distanceKm': distance_km, 'distanceSource': 'synthetic demo locations' if distance_km is not None else 'not configured'})
             remaining -= qty
     return output(200, {'requestId': rid, 'proposals': proposals, 'unmatchedQty': remaining})
 
@@ -211,7 +364,8 @@ def allocate(a, rid, body):
     lot = get('inventory-lots', 'lotId', body.get('lotId'))
     qty = integer(body.get('quantity'), 'quantity', 1)
     require(request['itemType'] == lot['itemType'], 422, 'Item types differ')
-    require(int(request['version']) == body.get('expectedVersion'), 409, 'Request changed')
+    expected_version = integer(body.get('expectedVersion'), 'expectedVersion', 1)
+    require(int(request['version']) == expected_version, 409, 'Request changed')
     progress = request_progress(request)
     require(qty <= max(0, int(request['quantity']) - progress['accepted'] - progress['inTransit'] - progress['reserved']), 409, 'Quantity exceeds remaining need')
     timestamp = now()
@@ -222,9 +376,28 @@ def allocate(a, rid, body):
     try:
         db().meta.client.transact_write_items(TransactItems=[
             {'Update': {'TableName': PREFIX+'inventory-lots', 'Key': wire({'lotId': lot['lotId']}), 'ConditionExpression': '#s = :verified AND availableQty >= :q', 'UpdateExpression': 'SET availableQty=availableQty-:q, reservedQty=reservedQty+:q ADD version :one', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': wire({':verified': 'VERIFIED', ':q': qty, ':one': 1})}},
-            {'ConditionCheck': {'TableName': PREFIX+'shelter-requests', 'Key': wire({'requestId': rid}), 'ConditionExpression': 'version = :v', 'ExpressionAttributeValues': wire({':v': request['version']})}},
+            {'Update': {
+                'TableName': PREFIX + 'shelter-requests',
+                'Key': wire({'requestId': rid}),
+                'ConditionExpression': 'version = :v AND #status = :active',
+                'UpdateExpression': 'SET updatedAt=:t ADD version :one',
+                'ExpressionAttributeNames': {'#status': 'status'},
+                'ExpressionAttributeValues': wire({
+                    ':v': request['version'],
+                    ':active': 'ACTIVE',
+                    ':t': timestamp,
+                    ':one': 1,
+                }),
+            }},
             *[{'Put': {'TableName': PREFIX+name, 'Item': wire(item), 'ConditionExpression': 'attribute_not_exists('+key+')'}} for name, item, key in [('allocations', allocation, 'allocationId'), ('pickup-tasks', task, 'taskId'), ('deliveries', delivery, 'deliveryId')]],
-            {'Put': {'TableName': PREFIX+'audit-events', 'Item': wire({'eventId': uid('EV'), 'eventType': 'STOCK_ALLOCATED', 'entityId': lot['lotId'], 'actorId': a['id'], 'quantity': qty, 'requestId': rid, 'timestamp': timestamp})}}
+            audit_put(audit_item(
+                'STOCK_ALLOCATED',
+                lot['lotId'],
+                actor_id(a),
+                timestamp,
+                quantity=qty,
+                requestId=rid,
+            ))
         ])
     except ClientError as exc:
         conditional_error(exc)
@@ -255,11 +428,26 @@ def claim(a, tid):
     if task.get('volunteerId') == a['id'] and task['status'] == 'CLAIMED':
         return output(200, task)
     try:
-        result = table('pickup-tasks').update_item(Key={'taskId': tid}, ConditionExpression=Attr('status').eq('AVAILABLE'), UpdateExpression='SET #s=:claimed, volunteerId=:v, claimedAt=:t', ExpressionAttributeNames={'#s': 'status'}, ExpressionAttributeValues={':claimed': 'CLAIMED', ':v': a['id'], ':t': now()}, ReturnValues='ALL_NEW')
+        timestamp = now()
+        db().meta.client.transact_write_items(TransactItems=[
+            {'Update': {
+                'TableName': PREFIX + 'pickup-tasks',
+                'Key': {'taskId': tid},
+                'ConditionExpression': '#s=:available',
+                'UpdateExpression': 'SET #s=:claimed, volunteerId=:v, claimedAt=:t',
+                'ExpressionAttributeNames': {'#s': 'status'},
+                'ExpressionAttributeValues': {
+                    ':available': 'AVAILABLE',
+                    ':claimed': 'CLAIMED',
+                    ':v': a['id'],
+                    ':t': timestamp,
+                },
+            }},
+            audit_transaction('TASK_CLAIMED', tid, actor_id(a), timestamp),
+        ])
     except ClientError as exc:
         conditional_error(exc)
-    event_record('TASK_CLAIMED', tid, a['id'])
-    return output(200, result['Attributes'])
+    return output(200, get('pickup-tasks', 'taskId', tid))
 
 
 def pickup(a, tid):
@@ -277,11 +465,17 @@ def pickup(a, tid):
             {'Update': {'TableName': PREFIX+'pickup-tasks', 'Key': w({'taskId': tid}), 'ConditionExpression': '#s=:claimed AND volunteerId=:v', 'UpdateExpression': 'SET #s=:picked, pickedUpAt=:t', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':claimed': 'CLAIMED', ':picked': 'PICKED_UP', ':v': a['id'], ':t': now()})}},
             {'Update': {'TableName': PREFIX+'inventory-lots', 'Key': w({'lotId': task['lotId']}), 'ConditionExpression': 'reservedQty >= :q AND physicalQty >= :q', 'UpdateExpression': 'SET reservedQty=reservedQty-:q, physicalQty=physicalQty-:q ADD version :one', 'ExpressionAttributeValues': w({':q': qty, ':one': 1})}},
             {'Update': {'TableName': PREFIX+'allocations', 'Key': w({'allocationId': allocation['allocationId']}), 'ConditionExpression': '#s=:reserved', 'UpdateExpression': 'SET #s=:picked', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':reserved': 'RESERVED', ':picked': 'PICKED_UP'})}},
-            {'Update': {'TableName': PREFIX+'deliveries', 'Key': w({'deliveryId': task['deliveryId']}), 'ConditionExpression': '#s=:pending', 'UpdateExpression': 'SET #s=:picked, volunteerId=:v, pickedUpAt=:t', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':pending': 'PENDING_PICKUP', ':picked': 'PICKED_UP', ':v': a['id'], ':t': now()})}}
+            {'Update': {'TableName': PREFIX+'deliveries', 'Key': w({'deliveryId': task['deliveryId']}), 'ConditionExpression': '#s=:pending', 'UpdateExpression': 'SET #s=:picked, volunteerId=:v, pickedUpAt=:t', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':pending': 'PENDING_PICKUP', ':picked': 'PICKED_UP', ':v': a['id'], ':t': now()})}},
+            audit_transaction(
+                'STOCK_PICKED_UP',
+                task['lotId'],
+                actor_id(a),
+                quantity=qty,
+                taskId=tid,
+            )
         ])
     except ClientError as exc:
         conditional_error(exc)
-    event_record('STOCK_PICKED_UP', task['lotId'], a['id'], quantity=qty, taskId=tid)
     return output(200, get('pickup-tasks', 'taskId', tid))
 
 
@@ -290,24 +484,27 @@ def transition(a, did, action, body):
     states = {'transit': (('PICKED_UP',), 'IN_TRANSIT'), 'complete': (('IN_TRANSIT',), 'DELIVERED_PENDING_CONFIRMATION'), 'redirect': (('IN_TRANSIT',), 'IN_TRANSIT'), 'confirm': (('DELIVERED_PENDING_CONFIRMATION',), 'ACCEPTED')}
     require(action in states, 404, 'Unknown action')
     allowed, target = states[action]
+    orig_request = None
+    dest_request = None
     if action in ('transit', 'complete'):
         allow(a, 'volunteer')
         require(delivery.get('volunteerId') == a['id'], 403, 'Delivery belongs to another volunteer')
     elif action == 'redirect':
         allow(a, 'coordinator')
         new_shelter = body.get('shelterId')
-        require(new_shelter in ('SH-001', 'SH-002') and new_shelter != delivery['destinationShelterId'], 400, 'Choose another shelter')
+        require(isinstance(new_shelter, str) and new_shelter != delivery['destinationShelterId'], 400, 'Choose another shelter')
         orig_request = get('shelter-requests', 'requestId', delivery['requestId'])
-        compatible = sorted(
-            [
-                r for r in scan('shelter-requests')
-                if r['shelterId'] == new_shelter
-                and r['itemType'] == orig_request['itemType']
-                and r['status'] == 'ACTIVE'
-                and int(r['quantity']) - request_progress(r)['accepted'] - request_progress(r)['inTransit'] >= int(delivery['quantity'])
-            ],
-            key=lambda r: (0 if r.get('priority') == 'URGENT' else 1, r.get('createdAt', ''), r['requestId']),
-        )
+        compatible = []
+        for request in scan('shelter-requests'):
+            if (
+                request['shelterId'] == new_shelter
+                and request['itemType'] == orig_request['itemType']
+                and request['status'] == 'ACTIVE'
+            ):
+                progress = request_progress(request)
+                if int(request['quantity']) - progress['accepted'] - progress['inTransit'] >= int(delivery['quantity']):
+                    compatible.append(request)
+        compatible.sort(key=lambda r: (0 if r.get('priority') == 'URGENT' else 1, r.get('createdAt', ''), r['requestId']))
         require(compatible, 409, 'Destination has no compatible outstanding need')
         dest_request = compatible[0]
         if body.get('destinationRequestId'):
@@ -326,6 +523,7 @@ def transition(a, did, action, body):
     values = {':new': target, ':t': now()}
     expression = 'SET #s=:new, updatedAt=:t'
     event_extra = {}
+    transaction = []
     if action == 'redirect':
         expression += ', destinationShelterId=:dest, originalShelterId=:original, requestId=:destReq, originalRequestId=:origReq'
         values.update({
@@ -340,15 +538,86 @@ def transition(a, did, action, body):
             'fromRequestId': delivery['requestId'],
             'toRequestId': dest_request['requestId'],
         }
+        transaction.extend([
+            {
+                'Update': {
+                    'TableName': PREFIX + 'shelter-requests',
+                    'Key': {'requestId': orig_request['requestId']},
+                    'ConditionExpression': 'version = :version AND #status = :active',
+                    'UpdateExpression': 'SET updatedAt=:t ADD version :one',
+                    'ExpressionAttributeNames': {'#status': 'status'},
+                    'ExpressionAttributeValues': {
+                        ':version': orig_request['version'],
+                        ':active': 'ACTIVE',
+                        ':t': values[':t'],
+                        ':one': 1,
+                    },
+                }
+            },
+            {
+                'Update': {
+                    'TableName': PREFIX + 'shelter-requests',
+                    'Key': {'requestId': dest_request['requestId']},
+                    'ConditionExpression': 'version = :version AND #status = :active',
+                    'UpdateExpression': 'SET updatedAt=:t ADD version :one',
+                    'ExpressionAttributeNames': {'#status': 'status'},
+                    'ExpressionAttributeValues': {
+                        ':version': dest_request['version'],
+                        ':active': 'ACTIVE',
+                        ':t': values[':t'],
+                        ':one': 1,
+                    },
+                }
+            },
+        ])
     if action == 'confirm':
         expression += ', acceptedQty=:accepted, confirmedAt=:t'
         values[':accepted'] = body['acceptedQty']
+        request = get('shelter-requests', 'requestId', delivery['requestId'])
+        transaction.append({
+            'Update': {
+                'TableName': PREFIX + 'shelter-requests',
+                'Key': {'requestId': request['requestId']},
+                'ConditionExpression': 'version = :version AND #status = :active',
+                'UpdateExpression': 'SET updatedAt=:t ADD version :one',
+                'ExpressionAttributeNames': {'#status': 'status'},
+                'ExpressionAttributeValues': {
+                    ':version': request['version'],
+                    ':active': 'ACTIVE',
+                    ':t': values[':t'],
+                    ':one': 1,
+                },
+            }
+        })
+    transaction.extend([
+        {
+            'Update': {
+                'TableName': PREFIX + 'deliveries',
+                'Key': {'deliveryId': did},
+                'ConditionExpression': '#s=:old AND updatedAt=:oldUpdatedAt' if 'updatedAt' in delivery else '#s=:old AND attribute_not_exists(updatedAt)',
+                'UpdateExpression': expression,
+                'ExpressionAttributeNames': updates,
+                'ExpressionAttributeValues': {
+                    **values,
+                    ':old': delivery['status'],
+                    **({':oldUpdatedAt': delivery['updatedAt']} if 'updatedAt' in delivery else {}),
+                },
+            }
+        },
+        audit_transaction(
+            'DELIVERY_' + action.upper(),
+            did,
+            actor_id(a),
+            values[':t'],
+            quantity=delivery['quantity'],
+            **event_extra,
+        ),
+    ])
     try:
-        result = table('deliveries').update_item(Key={'deliveryId': did}, ConditionExpression=Attr('status').eq(delivery['status']) & Attr('updatedAt').eq(delivery.get('updatedAt')) if 'updatedAt' in delivery else Attr('status').eq(delivery['status']) & Attr('updatedAt').not_exists(), UpdateExpression=expression, ExpressionAttributeNames=updates, ExpressionAttributeValues=values, ReturnValues='ALL_NEW')
+        db().meta.client.transact_write_items(TransactItems=transaction)
     except ClientError as exc:
         conditional_error(exc)
-    event_record('DELIVERY_' + action.upper(), did, a['id'], quantity=delivery['quantity'], **event_extra)
-    return output(200, result['Attributes'])
+    return output(200, get('deliveries', 'deliveryId', did))
 
 
 def initiate_return(a, did, body):
@@ -361,20 +630,35 @@ def initiate_return(a, did, body):
     require(delivery['status'] in ('PICKED_UP', 'IN_TRANSIT', 'DELIVERED_PENDING_CONFIRMATION'), 409, 'Delivery cannot be returned from current status')
     reason = str(body.get('reason', 'Returned to collection point'))[:300]
     timestamp = now()
-    cond = (Attr('status').eq(delivery['status']) & Attr('updatedAt').eq(delivery.get('updatedAt'))) if 'updatedAt' in delivery else (Attr('status').eq(delivery['status']) & Attr('updatedAt').not_exists())
     try:
-        result = table('deliveries').update_item(
-            Key={'deliveryId': did},
-            ConditionExpression=cond,
-            UpdateExpression='SET #s=:pending, returnReason=:r, returnInitiatedAt=:t, returnInitiatedBy=:by, updatedAt=:t',
-            ExpressionAttributeNames={'#s': 'status'},
-            ExpressionAttributeValues={':pending': 'RETURN_PENDING', ':r': reason, ':t': timestamp, ':by': a['id']},
-            ReturnValues='ALL_NEW',
-        )
+        db().meta.client.transact_write_items(TransactItems=[
+            {'Update': {
+                'TableName': PREFIX + 'deliveries',
+                'Key': {'deliveryId': did},
+                'ConditionExpression': '#status = :old AND updatedAt = :oldUpdatedAt' if 'updatedAt' in delivery else '#status = :old AND attribute_not_exists(updatedAt)',
+                'UpdateExpression': 'SET #status=:pending, returnReason=:r, returnInitiatedAt=:t, returnInitiatedBy=:by, updatedAt=:t',
+                'ExpressionAttributeNames': {'#status': 'status'},
+                'ExpressionAttributeValues': {
+                    ':old': delivery['status'],
+                    ':pending': 'RETURN_PENDING',
+                    ':r': reason,
+                    ':t': timestamp,
+                    ':by': a['id'],
+                    **({':oldUpdatedAt': delivery['updatedAt']} if 'updatedAt' in delivery else {}),
+                },
+            }},
+            audit_transaction(
+                'DELIVERY_RETURN_INITIATED',
+                did,
+                actor_id(a),
+                timestamp,
+                quantity=delivery['quantity'],
+                reason=reason,
+            ),
+        ])
     except ClientError as exc:
         conditional_error(exc)
-    event_record('DELIVERY_RETURN_INITIATED', did, a['id'], quantity=delivery['quantity'], reason=reason)
-    return output(200, result['Attributes'])
+    return output(200, get('deliveries', 'deliveryId', did))
 
 
 def verify_return(a, did, body):
@@ -388,6 +672,7 @@ def verify_return(a, did, body):
     restored_qty = returned_qty if condition in ('GOOD', 'FAIR') else 0
 
     task = get('pickup-tasks', 'taskId', delivery['taskId'])
+    request = get('shelter-requests', 'requestId', delivery['requestId'])
     allocation_id = task['allocationId']
     lot_id = task['lotId']
     timestamp = now()
@@ -428,12 +713,27 @@ def verify_return(a, did, body):
                     'eventId': uid('EV'),
                     'eventType': 'RETURN_VERIFIED',
                     'entityId': did,
-                    'actorId': a['id'],
+                    'actorId': actor_id(a),
                     'lotId': lot_id,
                     'returnedQty': returned_qty,
                     'restoredQty': restored_qty,
                     'condition': condition,
                     'timestamp': timestamp,
+                },
+            }
+        },
+        {
+            'Update': {
+                'TableName': PREFIX + 'shelter-requests',
+                'Key': {'requestId': request['requestId']},
+                'ConditionExpression': 'version = :version AND #status = :active',
+                'UpdateExpression': 'SET updatedAt=:t ADD version :one',
+                'ExpressionAttributeNames': {'#status': 'status'},
+                'ExpressionAttributeValues': {
+                    ':version': request['version'],
+                    ':active': 'ACTIVE',
+                    ':t': timestamp,
+                    ':one': 1,
                 },
             }
         },
@@ -465,6 +765,7 @@ def release(a, allocation_id):
     allocation = get('allocations', 'allocationId', allocation_id)
     task = next((x for x in scan('pickup-tasks') if x['allocationId'] == allocation_id), None)
     require(task is not None, 404, 'Task not found')
+    request = get('shelter-requests', 'requestId', allocation['requestId'])
     require(task['status'] in ('AVAILABLE', 'CLAIMED'), 409, 'Picked up goods cannot be released')
     qty = int(allocation['quantity'])
     def w(item): return item
@@ -473,11 +774,29 @@ def release(a, allocation_id):
             {'Update': {'TableName': PREFIX+'allocations', 'Key': w({'allocationId': allocation_id}), 'ConditionExpression': '#s=:reserved', 'UpdateExpression': 'SET #s=:released', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':reserved': 'RESERVED', ':released': 'RELEASED'})}},
             {'Update': {'TableName': PREFIX+'pickup-tasks', 'Key': w({'taskId': task['taskId']}), 'ConditionExpression': '#s=:old', 'UpdateExpression': 'SET #s=:cancelled', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':old': task['status'], ':cancelled': 'CANCELLED'})}},
             {'Update': {'TableName': PREFIX+'inventory-lots', 'Key': w({'lotId': allocation['lotId']}), 'ConditionExpression': 'reservedQty >= :q', 'UpdateExpression': 'SET reservedQty=reservedQty-:q, availableQty=availableQty+:q ADD version :one', 'ExpressionAttributeValues': w({':q': qty, ':one': 1})}},
-            {'Update': {'TableName': PREFIX+'deliveries', 'Key': w({'deliveryId': task['deliveryId']}), 'ConditionExpression': '#s=:pending', 'UpdateExpression': 'SET #s=:cancelled', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':pending': 'PENDING_PICKUP', ':cancelled': 'CANCELLED'})}}
+            {'Update': {'TableName': PREFIX+'deliveries', 'Key': w({'deliveryId': task['deliveryId']}), 'ConditionExpression': '#s=:pending', 'UpdateExpression': 'SET #s=:cancelled', 'ExpressionAttributeNames': {'#s': 'status'}, 'ExpressionAttributeValues': w({':pending': 'PENDING_PICKUP', ':cancelled': 'CANCELLED'})}},
+            {'Update': {
+                'TableName': PREFIX + 'shelter-requests',
+                'Key': w({'requestId': request['requestId']}),
+                'ConditionExpression': 'version = :version AND #s=:active',
+                'UpdateExpression': 'SET updatedAt=:t ADD version :one',
+                'ExpressionAttributeNames': {'#s': 'status'},
+                'ExpressionAttributeValues': w({
+                    ':version': request['version'],
+                    ':active': 'ACTIVE',
+                    ':t': now(),
+                    ':one': 1,
+                }),
+            }},
+            audit_transaction(
+                'RESERVATION_RELEASED',
+                allocation['lotId'],
+                actor_id(a),
+                quantity=qty,
+            ),
         ])
     except ClientError as exc:
         conditional_error(exc)
-    event_record('RESERVATION_RELEASED', allocation['lotId'], a['id'], quantity=qty)
     return output(200, {'released': allocation_id})
 
 
@@ -490,13 +809,14 @@ def ledger(a):
             errors.append({'lotId': lot['lotId'], 'reason': 'Inventory quantities do not balance'})
     for request in scan('shelter-requests'):
         progress = request_progress(request)
-        if progress['surplus'] == 0 and progress['conservationTotal'] != progress['requested']:
-            errors.append({'requestId': request['requestId'], 'reason': 'Request quantities do not balance'})
+        if progress['conservationTotal'] != progress['requested']:
+            reason = 'Request has an over-allocation' if progress['surplus'] else 'Request quantities do not balance'
+            errors.append({'requestId': request['requestId'], 'reason': reason})
     return output(200, {'balanced': not errors, 'errors': errors})
 
 
 def require_demo_mode():
-    require(os.getenv('DEMO_MODE', 'false').lower() == 'true', 403, 'Demo endpoints are disabled')
+    require(demo_mode_enabled(), 403, 'Demo endpoints are disabled')
 
 
 def demo_seed(a):
@@ -540,11 +860,17 @@ def route(event):
         return output(200, {
             'status': 'ok',
             'service': 'blanket-run-api',
-            'demoMode': os.getenv('DEMO_MODE', 'false').lower() == 'true',
+            'demoMode': demo_mode_enabled(),
             'timestamp': now(),
         })
+    if method == 'POST' and path in ('/demo/seed', '/demo/reset') and not demo_mode_enabled():
+        return output(403, {'error': 'Demo endpoints are disabled'})
     a = actor(event)
-    body = json.loads(event.get('body') or '{}') if method in ('POST', 'PATCH') else {}
+    if method in ('POST', 'PATCH'):
+        body = json.loads(event.get('body') or '{}')
+        require(isinstance(body, dict), 400, 'Request body must be a JSON object')
+    else:
+        body = {}
     if method == 'GET' and path == '/dashboard': return dashboard(a)
     if method == 'GET' and path == '/inventory': return inventory(a)
     if method == 'POST' and path == '/donations': return donation(a, body)
@@ -581,6 +907,7 @@ def route(event):
 
 def handler(event, context):
     try:
+        validate_runtime_configuration()
         return route(event)
     except ApiError as exc:
         return output(exc.code, {'error': exc.message})

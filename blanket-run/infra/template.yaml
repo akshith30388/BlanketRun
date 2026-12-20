@@ -1,12 +1,31 @@
 ﻿AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Blanket Run winter relief logistics API (demo identity tokens)
+Description: Blanket Run winter relief API — role-scoped access with retained relief records.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: React SPA -> Cognito user pool -> HTTP API JWT authorizer -> Lambda -> seven DynamoDB tables
+    must:
+      - prod->DemoMode=false
+      - Cognito groups are admin-assigned; Lambda enforces exactly one trusted application role
+      - table data survives stack deletion and replacement
+    ref:
+      - at: ../README.md
+        has: Auth setup, role assignment, local demo, and deployment constraints
 
 Parameters:
   FrontendOrigin:
     Type: String
+    Default: https://example.invalid
+    AllowedPattern: '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
+    Description: HTTPS frontend origin for hosted environments; replace the demo placeholder before staging or production.
+  LocalDemoOrigin:
+    Type: String
     Default: http://localhost:5173
-    Description: Exact allowed CORS origin for the frontend (e.g. Amplify URL).
+    AllowedPattern: '^http://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?$'
+    Description: Loopback-only frontend origin used by the isolated demo environment.
   EnvironmentName:
     Type: String
     Default: demo
@@ -25,6 +44,25 @@ Parameters:
 
 Conditions:
   IsDemoMode: !Equals [!Ref DemoMode, 'true']
+  IsCognitoLoginEnabled: !Equals [!Ref DemoMode, 'false']
+  IsProduction: !Equals [!Ref EnvironmentName, prod]
+
+Rules:
+  ProductionDemoModeDisabled:
+    RuleCondition: !Equals [!Ref EnvironmentName, prod]
+    Assertions:
+      - Assert: !Equals [!Ref DemoMode, 'false']
+        AssertDescription: DemoMode must be false when EnvironmentName is prod.
+  DemoModeIsolated:
+    RuleCondition: !Equals [!Ref DemoMode, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref EnvironmentName, demo]
+        AssertDescription: DemoMode can only be enabled when EnvironmentName is demo.
+  HostedFrontendUsesHttps:
+    RuleCondition: !Equals [!Ref DemoMode, 'false']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref FrontendOrigin, 'https://example.invalid']]
+        AssertDescription: Set FrontendOrigin to the deployed HTTPS frontend origin when Cognito login is enabled.
 
 Globals:
   Function:
@@ -34,27 +72,217 @@ Globals:
     Environment:
       Variables:
         TABLE_PREFIX: !Sub 'blanket-run-${EnvironmentName}-'
-        CORS_ORIGIN: !Ref FrontendOrigin
+        CORS_ORIGIN: !If [IsDemoMode, !Ref LocalDemoOrigin, !Ref FrontendOrigin]
         DEMO_MODE: !Ref DemoMode
+        ENVIRONMENT_NAME: !Ref EnvironmentName
+        COGNITO_APP_CLIENT_ID: !Ref BlanketRunWebClient
 
 Resources:
   BlanketRunApi:
     Type: AWS::Serverless::HttpApi
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: HTTP ingress uses a Cognito JWT authorizer outside demo mode; health stays public for deployment checks
+        must:
+          - production routes require a valid access token from this stack's user pool
+          - CORS origin stays restricted to the configured frontend origin
     Properties:
       StageName: v1
+      DefaultRouteSettings:
+        DetailedMetricsEnabled: true
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      AccessLogSettings:
+        DestinationArn: !GetAtt BlanketRunApiAccessLogs.Arn
+        Format: >-
+          {"requestId":"$context.requestId","requestTime":"$context.requestTime","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength"}
+      Auth:
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${BlanketRunUserPool}'
+              audience:
+                - !Ref BlanketRunWebClient
+        DefaultAuthorizer: !If [IsDemoMode, !Ref 'AWS::NoValue', CognitoJwtAuthorizer]
       CorsConfiguration:
-        AllowOrigins: [!Ref FrontendOrigin]
-        AllowHeaders: [content-type, x-demo-token]
+        AllowOrigins:
+          - !If [IsDemoMode, !Ref LocalDemoOrigin, !Ref FrontendOrigin]
+        AllowHeaders: [authorization, content-type, x-demo-token]
         AllowMethods: [GET, POST, PATCH, OPTIONS]
+
+  BlanketRunUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Email-verified user directory issues API tokens; self-sign-up users receive no data access until an administrator assigns one role group
+        must:
+          - keep deletion protection active to prevent accidental loss of user identities
+          - require TOTP MFA and verified email recovery
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      DeletionProtection: ACTIVE
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      MfaConfiguration: 'ON'
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+
+  BlanketRunWebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Public browser client uses SRP without a client secret; short-lived tokens and rotating refresh tokens reduce credential exposure
+        must:
+          - never generate or expose a client secret in the browser
+          - omit ALLOW_REFRESH_TOKEN_AUTH while refresh-token rotation is enabled
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-web'
+      UserPoolId: !Ref BlanketRunUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH]
+      EnableTokenRevocation: true
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 30
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      PreventUserExistenceErrors: ENABLED
+      ReadAttributes: [email, email_verified]
+      WriteAttributes: [email]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email]
+      CallbackURLs:
+        - !Sub '${FrontendOrigin}/'
+      LogoutURLs:
+        - !Sub '${FrontendOrigin}/'
+        - !Sub '${FrontendOrigin}/?reauth=1'
+      SupportedIdentityProviders: [COGNITO]
+
+  BlanketRunLoginDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: IsCognitoLoginEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: serves Cognito-managed authorization-code login over HTTPS for the browser client
+        must:
+          - domain prefix stays unique and environment-specific
+    Properties:
+      Domain: !Sub 'blanket-run-${EnvironmentName}-${AWS::AccountId}'
+      ManagedLoginVersion: 2
+      UserPoolId: !Ref BlanketRunUserPool
+
+  BlanketRunLoginBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    Condition: IsCognitoLoginEnabled
+    DependsOn: BlanketRunLoginDomain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enables Cognito managed-login v2 for the public SPA client
+        must:
+          - keep a branding style associated with every client using the managed login domain
+    Properties:
+      ClientId: !Ref BlanketRunWebClient
+      UserPoolId: !Ref BlanketRunUserPool
+      UseCognitoProvidedValues: true
+
+  CoordinatorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: trusted coordinator role for network-wide allocation, reconciliation, and audit workflows
+        must:
+          - assign only to approved coordinator accounts
+    Properties:
+      GroupName: Coordinator
+      Description: Network coordination and administration.
+      UserPoolId: !Ref BlanketRunUserPool
+
+  CollectionCentreGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: collection-centre role for registering, verifying, and viewing its own inventory
+        must:
+          - assign only to approved collection-centre accounts
+    Properties:
+      GroupName: CollectionCentre
+      Description: Collection-centre inventory operations.
+      UserPoolId: !Ref BlanketRunUserPool
+
+  ShelterGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: shelter role for managing its own requests and confirming its deliveries
+        must:
+          - assign only to approved shelter accounts
+    Properties:
+      GroupName: Shelter
+      Description: Shelter request and delivery operations.
+      UserPoolId: !Ref BlanketRunUserPool
+
+  VolunteerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: volunteer role for claiming assigned pickup work and updating its deliveries
+        must:
+          - assign only to approved volunteer accounts
+    Properties:
+      GroupName: Volunteer
+      Description: Volunteer pickup and delivery operations.
+      UserPoolId: !Ref BlanketRunUserPool
 
   BlanketRunLogGroup:
     Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: bounds Lambda execution log retention while preserving recent operational evidence
+        must:
+          - log retention remains finite and parameterized
     Properties:
       LogGroupName: !Sub '/aws/lambda/${BlanketRunFunction}'
       RetentionInDays: !Ref LogRetentionDays
 
+  BlanketRunApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: records API outcomes without source IPs, authorization headers, or request bodies
+        must:
+          - log retention remains finite and parameterized
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${AWS::StackName}-http-api'
+      RetentionInDays: !Ref LogRetentionDays
+
   BlanketRunFunction:
     Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: owns business authorization and DynamoDB workflows; API Gateway authenticates JWTs before invoking it
+        must:
+          - derive production role only from Cognito groups and principal identity only from the verified subject
+          - accept demo headers only when DemoMode is true
     Properties:
       CodeUri: ../backend/
       Handler: src.handler.handler
@@ -67,6 +295,7 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
                 - dynamodb:TransactWriteItems
+                - dynamodb:ConditionCheckItem
               Resource:
                 - !GetAtt InventoryLots.Arn
                 - !GetAtt ShelterRequests.Arn
@@ -74,6 +303,11 @@ Resources:
                 - !GetAtt Deliveries.Arn
                 - !GetAtt Allocations.Arn
                 - !GetAtt AuditEvents.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource:
+                - !GetAtt OrganizationMappings.Arn
         - !If
           - IsDemoMode
           - Statement:
@@ -90,6 +324,14 @@ Resources:
                   - !GetAtt AuditEvents.Arn
           - !Ref 'AWS::NoValue'
       Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
         Api:
           Type: HttpApi
           Properties:
@@ -99,51 +341,168 @@ Resources:
 
   InventoryLots:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: verified donation lots and physical/reserved/available stock ledger
+        must:
+          - preserve table data across stack deletion and replacement
     Properties:
       TableName: !Sub 'blanket-run-${EnvironmentName}-inventory-lots'
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions: [{AttributeName: lotId, AttributeType: S}]
       KeySchema: [{AttributeName: lotId, KeyType: HASH}]
 
   ShelterRequests:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: shelter demand records and versioned request state
+        must:
+          - preserve table data across stack deletion and replacement
     Properties:
       TableName: !Sub 'blanket-run-${EnvironmentName}-shelter-requests'
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions: [{AttributeName: requestId, AttributeType: S}]
       KeySchema: [{AttributeName: requestId, KeyType: HASH}]
 
   PickupTasks:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: pickup work and volunteer assignment state
+        must:
+          - preserve table data across stack deletion and replacement
     Properties:
       TableName: !Sub 'blanket-run-${EnvironmentName}-pickup-tasks'
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions: [{AttributeName: taskId, AttributeType: S}]
       KeySchema: [{AttributeName: taskId, KeyType: HASH}]
 
   Deliveries:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: delivery lifecycle and shelter receipt state
+        must:
+          - preserve table data across stack deletion and replacement
     Properties:
       TableName: !Sub 'blanket-run-${EnvironmentName}-deliveries'
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions: [{AttributeName: deliveryId, AttributeType: S}]
       KeySchema: [{AttributeName: deliveryId, KeyType: HASH}]
 
   Allocations:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: atomic stock reservations tied to shelter requests and pickup work
+        must:
+          - preserve table data across stack deletion and replacement
     Properties:
       TableName: !Sub 'blanket-run-${EnvironmentName}-allocations'
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions: [{AttributeName: allocationId, AttributeType: S}]
       KeySchema: [{AttributeName: allocationId, KeyType: HASH}]
 
   AuditEvents:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: audit events for inventory, allocation, pickup, delivery, and return actions
+        must:
+          - preserve audit history across stack deletion and replacement
     Properties:
       TableName: !Sub 'blanket-run-${EnvironmentName}-audit-events'
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions: [{AttributeName: eventId, AttributeType: S}]
       KeySchema: [{AttributeName: eventId, KeyType: HASH}]
+
+  OrganizationMappings:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: trusted mapping from Cognito subject and application role to an owning organization
+        must:
+          - mappings are provisioned only by trusted administrators
+          - preserve access-control mappings across stack deletion and replacement
+    Properties:
+      TableName: !Sub 'blanket-run-${EnvironmentName}-organization-mappings'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions: [{AttributeName: userSub, AttributeType: S}]
+      KeySchema: [{AttributeName: userSub, KeyType: HASH}]
+
+  BlanketRunApi5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: surfaces API Gateway server-side errors for operator response
+        must:
+          - retain API ID and stage dimensions so the alarm stays scoped to this API
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-api-5xx'
+      AlarmDescription: API Gateway returned one or more server-side errors in a five-minute period.
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref BlanketRunApi
+        - Name: Stage
+          Value: v1
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
 
 Outputs:
   ApiUrl:
@@ -152,3 +511,13 @@ Outputs:
   TablePrefix:
     Description: DynamoDB table name prefix for this environment.
     Value: !Sub 'blanket-run-${EnvironmentName}-'
+  CognitoUserPoolId:
+    Description: Cognito user pool ID for frontend configuration.
+    Value: !Ref BlanketRunUserPool
+  CognitoAppClientId:
+    Description: Public Cognito app client ID for frontend configuration.
+    Value: !Ref BlanketRunWebClient
+  CognitoDomain:
+    Condition: IsCognitoLoginEnabled
+    Description: Cognito managed-login domain for frontend configuration.
+    Value: !Sub 'blanket-run-${EnvironmentName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com'

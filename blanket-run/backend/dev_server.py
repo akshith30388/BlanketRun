@@ -8,7 +8,7 @@ import boto3
 from moto import mock_aws
 from src import handler as api
 
-TABLES = {'inventory-lots': 'lotId', 'shelter-requests': 'requestId', 'pickup-tasks': 'taskId', 'deliveries': 'deliveryId', 'allocations': 'allocationId', 'audit-events': 'eventId'}
+TABLES = {'inventory-lots': 'lotId', 'shelter-requests': 'requestId', 'pickup-tasks': 'taskId', 'deliveries': 'deliveryId', 'allocations': 'allocationId', 'audit-events': 'eventId', 'organization-mappings': 'userSub'}
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -33,6 +33,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 def main():
     os.environ.setdefault('AWS_DEFAULT_REGION', 'ap-south-1')
     os.environ.setdefault('DEMO_MODE', 'true')
+    os.environ.setdefault('ENVIRONMENT_NAME', 'demo')
     with mock_aws():
         client = boto3.client('dynamodb', region_name='ap-south-1')
         for name, key in TABLES.items():

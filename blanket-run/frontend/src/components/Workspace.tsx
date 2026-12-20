@@ -18,7 +18,7 @@ import {
   Truck,
   X,
 } from 'lucide-react';
-import { API_BASE_URL, ROLE_LABELS, ROLE_SUBTITLES, apiCall, type Item, type Role } from '../api';
+import { API_BASE_URL, DEMO_ROLES, ROLE_LABELS, ROLE_SUBTITLES, apiCall, type Item, type Role } from '../api';
 import { BrandLogo } from './BrandLogo';
 import { AnimatedCounter } from './AnimatedCounter';
 import { WinterGarment } from './WinterGarment';
@@ -26,8 +26,10 @@ import { WinterGarmentArt } from './WinterGarmentArt';
 
 interface WorkspaceProps {
   role: Role;
+  demoMode: boolean;
   onRoleChange: (role: Role, nextTab?: string) => void;
   initialTab?: string;
+  onSignOut: () => void;
   onBackToLanding: () => void;
 }
 
@@ -42,11 +44,12 @@ const TAB_ICONS: Record<string, typeof LayoutDashboard> = {
 
 function defaultTabForRole(role: Role) {
   if (role === 'coordinator') return 'Overview';
+  if (role === 'collection-centre') return 'Collection Centre';
   if (role.startsWith('shelter')) return 'Requests';
   return 'Tasks';
 }
 
-export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: WorkspaceProps) {
+export function Workspace({ role, demoMode, onRoleChange, initialTab, onSignOut, onBackToLanding }: WorkspaceProps) {
   const prefersReduced = useReducedMotion();
   const [tab, setTab] = useState(initialTab || defaultTabForRole(role));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -58,7 +61,7 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
   const [events, setEvents] = useState<Item[]>([]);
   const [dashboard, setDashboard] = useState<Item | null>(null);
   const [ledger, setLedger] = useState<Item | null>(null);
-  const [demoMode, setDemoMode] = useState(false);
+  const [redirectTargets, setRedirectTargets] = useState<Record<string, string>>({});
 
   const [loading, setLoading] = useState(false);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
@@ -70,17 +73,22 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
   const [point, setPoint] = useState('CP-001');
   const [priority, setPriority] = useState('NORMAL');
   const [notes, setNotes] = useState('');
+  const [verificationQuantities, setVerificationQuantities] = useState<Record<string, number>>({});
+  const [verificationConditions, setVerificationConditions] = useState<Record<string, 'GOOD' | 'FAIR'>>({});
   const [match, setMatch] = useState<Item | null>(null);
 
   const coordinator = role === 'coordinator';
+  const collectionCentre = role === 'collection-centre';
   const shelter = role.startsWith('shelter');
   const volunteer = role.startsWith('volunteer');
 
-  const tabs = coordinator
-    ? ['Overview', 'Collection Centre', 'Requests', 'Tasks', 'Activity']
-    : shelter
-      ? ['Requests', 'Deliveries']
-      : ['Tasks'];
+  const tabs = collectionCentre
+    ? ['Collection Centre']
+    : coordinator
+      ? ['Overview', 'Collection Centre', 'Requests', 'Tasks', 'Activity']
+      : shelter
+        ? ['Requests', 'Deliveries']
+        : ['Tasks'];
 
   useEffect(() => {
     if (initialTab && tabs.includes(initialTab)) {
@@ -98,30 +106,35 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
       const [r, t, dv] = await Promise.all([
         coordinator || shelter ? apiCall('/requests', role) : Promise.resolve({ items: [] }),
         coordinator || volunteer ? apiCall('/tasks', role) : Promise.resolve({ items: [] }),
-        apiCall('/deliveries', role),
+        coordinator || shelter || volunteer ? apiCall('/deliveries', role) : Promise.resolve({ items: [] }),
       ]);
       setRequests(r.items || []);
       setTasks(t.items || []);
       setDeliveries(dv.items || []);
       if (coordinator) {
-        const [i, d, e, l, h] = await Promise.all([
+        const [i, d, e, l] = await Promise.all([
           apiCall('/inventory', role),
           apiCall('/dashboard', role),
           apiCall('/events', role),
           apiCall('/ledger/verify', role),
-          apiCall('/health', role).catch(() => ({ demoMode: false })),
         ]);
         setInventory(i.items || []);
         setDashboard(d);
         setEvents(e.items || []);
         setLedger(l);
-        setDemoMode(Boolean(h?.demoMode));
+      } else if (collectionCentre) {
+        const [i] = await Promise.all([
+          apiCall('/inventory', role),
+        ]);
+        setInventory(i.items || []);
+        setDashboard(null);
+        setEvents([]);
+        setLedger(null);
       } else {
         setInventory([]);
         setDashboard(null);
         setEvents([]);
         setLedger(null);
-        setDemoMode(false);
       }
       setHasLoadedOnce(true);
     } catch (e) {
@@ -129,7 +142,7 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
     } finally {
       setLoading(false);
     }
-  }, [role, coordinator]);
+  }, [role, coordinator, collectionCentre, shelter, volunteer]);
 
   useEffect(() => {
     void refresh();
@@ -174,11 +187,27 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
       r.progress?.surplus > 0 ||
       r.progress?.reserved > Math.max(0, r.quantity - (r.progress?.accepted || 0) - (r.progress?.inTransit || 0))
   );
+  const compatibleRedirectRequests = (delivery: Item) => {
+    const sourceRequest = requests.find((request) => request.requestId === delivery.requestId);
+    if (!sourceRequest) return [];
+    return requests.filter(
+      (request) =>
+        request.status === 'ACTIVE' &&
+        request.shelterId !== delivery.destinationShelterId &&
+        request.itemType === sourceRequest.itemType &&
+        Number(request.quantity) -
+          Number(request.progress?.accepted || 0) -
+          Number(request.progress?.inTransit || 0) >=
+          Number(delivery.quantity)
+    );
+  };
 
   const pageSubtitle = coordinator
     ? tab === 'Collection Centre'
       ? 'Register incoming donations, verify physical quantities, and monitor live verified stock lots.'
       : 'Coordinate verified stock, shelter demand, allocations, and ledger integrity.'
+    : collectionCentre
+      ? 'Register donations, verify physical quantities, and inspect this collection centre’s stock.'
     : shelter
       ? 'Publish versioned winter relief requests and confirm incoming deliveries.'
       : 'Claim available pickup tasks and update delivery milestones from the field.';
@@ -208,7 +237,7 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
           <ArrowLeft size={14} /> Back to landing
         </button>
 
-        <p className="sidebar-section-label">DEMO WORKSPACE</p>
+        <p className="sidebar-section-label">{demoMode ? 'DEMO WORKSPACE' : 'NETWORK WORKSPACE'}</p>
         <nav className="sidebar-nav">
           {tabs.map((x) => {
             const Icon = TAB_ICONS[x] || LayoutDashboard;
@@ -240,7 +269,7 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
             </div>
           </div>
           <p className="sidebar-disclaimer">
-            Synthetic demo data · No live relief operations
+            {demoMode ? 'Synthetic demo data · No live relief operations' : 'Access is limited to your assigned role'}
           </p>
         </div>
       </aside>
@@ -274,21 +303,23 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
               <span>{loading ? 'Refreshing…' : 'Refresh'}</span>
             </button>
 
-            <label className="role-select-wrap">
-              <span className="sr-only">Demo identity</span>
-              <select
-                aria-label="Demo identity"
-                value={role}
-                onChange={(e) => handleRoleSelect(e.target.value as Role)}
-                className="winter-select"
-              >
-                {Object.entries(ROLE_LABELS).map(([key, value]) => (
-                  <option key={key} value={key}>
-                    {value} demo
-                  </option>
-                ))}
-              </select>
-            </label>
+            {demoMode ? (
+              <label className="role-select-wrap">
+                <span className="sr-only">Demo identity</span>
+                <select
+                  aria-label="Demo identity"
+                  value={role}
+                  onChange={(e) => handleRoleSelect(e.target.value as Role)}
+                  className="winter-select"
+                >
+                  {DEMO_ROLES.map((key) => (
+                    <option key={key} value={key}>{ROLE_LABELS[key]} demo</option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <button type="button" className="btn-glass btn-sm" onClick={onSignOut}>Sign out</button>
+            )}
           </div>
         </header>
 
@@ -519,62 +550,150 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
               )}
 
               {/* COLLECTION CENTRE (Coordinator inventory & donation verification) */}
-              {coordinator && tab === 'Collection Centre' && (
+              {(collectionCentre || coordinator) && tab === 'Collection Centre' && (
                 <>
-                  <section className="glass-card panel-card">
-                    <div className="panel-head">
-                      <div>
-                        <h2>Register and verify donation</h2>
-                        <p>Record incoming winter relief items and verify physical condition into live stock.</p>
+                  {(collectionCentre || demoMode) && (
+                    <section className="glass-card panel-card">
+                      <div className="panel-head">
+                        <div>
+                          <h2>Register donation</h2>
+                          <p>Record reported incoming relief items. Registration does not make stock available.</p>
+                        </div>
+                        <span className="pill-tag amber">Reported Quantity</span>
                       </div>
-                      <span className="pill-tag amber">Physical Verification</span>
-                    </div>
 
-                    <div className="winter-form">
-                      <label>
-                        <span>Collection point</span>
-                        <select value={point} onChange={(e) => setPoint(e.target.value)}>
-                          <option value="CP-001">Madhapur · CP-001</option>
-                          <option value="CP-002">Secunderabad · CP-002</option>
-                        </select>
-                      </label>
-                      <label>
-                        <span>Item</span>
-                        <select value={itemType} onChange={(e) => setItemType(e.target.value)}>
-                          <option value="BLANKET">BLANKET</option>
-                          <option value="JACKET">JACKET</option>
-                        </select>
-                      </label>
-                      <label>
-                        <span>Verified quantity</span>
-                        <input
-                          type="number"
-                          min={1}
-                          value={quantity}
-                          onChange={(e) => setQuantity(Number(e.target.value))}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={async () => {
-                          const lot = await act('/donations', 'POST', {
-                            collectionPointId: point,
+                      <div className="winter-form">
+                        {demoMode && coordinator && (
+                          <label>
+                            <span>Collection point</span>
+                            <select value={point} onChange={(e) => setPoint(e.target.value)}>
+                              <option value="CP-001">Madhapur · CP-001</option>
+                              <option value="CP-002">Secunderabad · CP-002</option>
+                            </select>
+                          </label>
+                        )}
+                        <label>
+                          <span>Item</span>
+                          <select value={itemType} onChange={(e) => setItemType(e.target.value)}>
+                            <option value="BLANKET">BLANKET</option>
+                            <option value="JACKET">JACKET</option>
+                          </select>
+                        </label>
+                        <label>
+                          <span>Reported quantity</span>
+                          <input
+                            type="number"
+                            min={1}
+                            step={1}
+                            value={quantity}
+                            onChange={(e) => setQuantity(Number(e.target.value))}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() => void act('/donations', 'POST', {
+                            ...(demoMode && coordinator ? { collectionPointId: point } : {}),
                             itemType,
                             quantity,
-                          });
-                          if (lot) {
-                            await act(`/donations/${lot.lotId}/verify`, 'POST', {
-                              quantity,
-                              condition: 'GOOD',
-                            });
-                          }
-                        }}
-                      >
-                        <PackageCheck size={16} /> Register and verify
-                      </button>
-                    </div>
-                  </section>
+                          })}
+                        >
+                          <PackageCheck size={16} /> Register donation
+                        </button>
+                      </div>
+                    </section>
+                  )}
+
+                  {(collectionCentre || (coordinator && demoMode)) && (
+                    <section className="glass-card panel-card">
+                      <div className="panel-head">
+                        <div>
+                          <h2>Physical verification</h2>
+                          <p>Only physically counted GOOD or FAIR items become available stock.</p>
+                        </div>
+                        <span className="pill-tag amber">Required Before Allocation</span>
+                      </div>
+
+                      {inventory.filter((lot) => lot.status === 'REGISTERED').length === 0 ? (
+                        <div className="empty-state">
+                          <PackageCheck size={24} />
+                          <p>No registered lots are waiting for physical verification.</p>
+                        </div>
+                      ) : (
+                        <div className="verification-list">
+                          {inventory.filter((lot) => lot.status === 'REGISTERED').map((lot) => (
+                            <div className="verification-row" key={lot.lotId}>
+                              <div>
+                                <b className="mono">{lot.lotId}</b>
+                                <span>{lot.itemType} · {lot.collectionPointId} · reported {lot.registeredQty}</span>
+                              </div>
+                              <label>
+                                <span>Physically counted</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={Number(lot.registeredQty)}
+                                  step={1}
+                                  value={verificationQuantities[lot.lotId] ?? Number(lot.registeredQty)}
+                                  onChange={(event) => setVerificationQuantities((current) => ({
+                                    ...current,
+                                    [lot.lotId]: Number(event.target.value),
+                                  }))}
+                                />
+                              </label>
+                              <label>
+                                <span>Condition</span>
+                                <select
+                                  value={verificationConditions[lot.lotId] ?? 'GOOD'}
+                                  onChange={(event) => setVerificationConditions((current) => ({
+                                    ...current,
+                                    [lot.lotId]: event.target.value as 'GOOD' | 'FAIR',
+                                  }))}
+                                >
+                                  <option value="GOOD">GOOD</option>
+                                  <option value="FAIR">FAIR</option>
+                                </select>
+                              </label>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                onClick={async () => {
+                                  const reportedQuantity = Number(lot.registeredQty);
+                                  const countedQuantity = verificationQuantities[lot.lotId] ?? reportedQuantity;
+                                  if (
+                                    !Number.isInteger(countedQuantity)
+                                    || countedQuantity < 1
+                                    || countedQuantity > reportedQuantity
+                                  ) {
+                                    setError(`Physically counted quantity must be a whole number between 1 and ${reportedQuantity}.`);
+                                    return;
+                                  }
+                                  const verified = await act(`/donations/${lot.lotId}/verify`, 'POST', {
+                                    quantity: countedQuantity,
+                                    condition: verificationConditions[lot.lotId] ?? 'GOOD',
+                                  });
+                                  if (verified) {
+                                    setVerificationQuantities((current) => {
+                                      const next = { ...current };
+                                      delete next[lot.lotId];
+                                      return next;
+                                    });
+                                    setVerificationConditions((current) => {
+                                      const next = { ...current };
+                                      delete next[lot.lotId];
+                                      return next;
+                                    });
+                                  }
+                                }}
+                              >
+                                Verify physical stock
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  )}
 
                   <section className="glass-card panel-card">
                     <div className="panel-head">
@@ -805,7 +924,9 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
                         <div className="list-row" key={p.lotId}>
                           <div>
                             <b className="mono">{p.lotId}</b>
-                            <small>{p.quantity} units · {p.distanceKm} km (seeded)</small>
+                            <small>
+                              {p.quantity} units · {p.distanceKm == null ? 'Distance not configured' : `${p.distanceKm} km (seeded)`}
+                            </small>
                           </div>
                           <button
                             type="button"
@@ -936,17 +1057,47 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
                           </button>
                         )}
                         {coordinator && d.status === 'IN_TRANSIT' && (
-                          <button
-                            type="button"
-                            className="btn-glass btn-sm"
-                            onClick={() =>
-                              void act(`/deliveries/${d.deliveryId}/redirect`, 'POST', {
-                                shelterId: d.destinationShelterId === 'SH-001' ? 'SH-002' : 'SH-001',
-                              })
-                            }
-                          >
-                            Redirect to other shelter
-                          </button>
+                          <>
+                            <label className="compact-label">
+                              <span>Redirect to compatible need</span>
+                              <select
+                                value={redirectTargets[d.deliveryId] || ''}
+                                onChange={(event) =>
+                                  setRedirectTargets((current) => ({
+                                    ...current,
+                                    [d.deliveryId]: event.target.value,
+                                  }))
+                                }
+                              >
+                                <option value="">Select a shelter request</option>
+                                {compatibleRedirectRequests(d).map((request) => (
+                                  <option key={request.requestId} value={request.requestId}>
+                                    {request.shelterId} · {request.itemType} · {request.requestId}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <button
+                              type="button"
+                              className="btn-glass btn-sm"
+                              disabled={!compatibleRedirectRequests(d).some(
+                                (request) => request.requestId === redirectTargets[d.deliveryId]
+                              )}
+                              onClick={() => {
+                                const target = compatibleRedirectRequests(d).find(
+                                  (request) => request.requestId === redirectTargets[d.deliveryId]
+                                );
+                                if (target) {
+                                  void act(`/deliveries/${d.deliveryId}/redirect`, 'POST', {
+                                    shelterId: target.shelterId,
+                                    destinationRequestId: target.requestId,
+                                  });
+                                }
+                              }}
+                            >
+                              Redirect delivery
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -1030,7 +1181,7 @@ export function Workspace({ role, onRoleChange, initialTab, onBackToLanding }: W
 
         <footer className="workspace-footer">
           <span>BLANKET RUN · GET WARMTH WHERE IT'S NEEDED.</span>
-          <span>Synthetic demo workspace · API live data</span>
+          <span>{demoMode ? 'Synthetic demo workspace · API live data' : 'Authenticated workspace · API live data'}</span>
         </footer>
       </main>
     </div>

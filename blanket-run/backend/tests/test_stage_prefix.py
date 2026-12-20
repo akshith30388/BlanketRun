@@ -12,6 +12,7 @@ TABLES = {
     'deliveries': 'deliveryId',
     'allocations': 'allocationId',
     'audit-events': 'eventId',
+    'organization-mappings': 'userSub',
 }
 
 

@@ -15,6 +15,13 @@ import type { Role } from '../api';
 
 interface LandingPageProps {
   onStart: (role?: Role, initialTab?: string) => void;
+  demoMode: boolean;
+  authenticated: boolean;
+  hasRole: boolean;
+  authConfigured: boolean;
+  authError: string;
+  onSignIn: () => void;
+  onSignOut: () => void;
 }
 
 const STEPS = [
@@ -53,7 +60,16 @@ const SHOWCASE_ITEMS: { kind: GarmentKind; title: string; subtitle: string; trac
   { kind: 'cap', title: 'Woollen Cap', subtitle: 'Ribbed thermal beanies that retain vital body heat.', tracked: 'Illustrative winter essential' },
 ];
 
-export function LandingPage({ onStart }: LandingPageProps) {
+export function LandingPage({
+  onStart,
+  demoMode,
+  authenticated,
+  hasRole,
+  authConfigured,
+  authError,
+  onSignIn,
+  onSignOut,
+}: LandingPageProps) {
   const prefersReduced = useReducedMotion();
 
   const scrollToHowItWorks = () => {
@@ -76,9 +92,24 @@ export function LandingPage({ onStart }: LandingPageProps) {
           >
             Essentials
           </button>
-          <button type="button" className="btn-primary btn-sm" onClick={() => onStart('coordinator', 'Overview')}>
-            Open Workspace <ArrowRight size={14} />
-          </button>
+          {authenticated && hasRole ? (
+            <button type="button" className="btn-primary btn-sm" onClick={() => onStart()}>
+              Open Workspace <ArrowRight size={14} />
+            </button>
+          ) : authenticated && !demoMode ? (
+            <button type="button" className="nav-ghost" onClick={onSignOut}>Sign out</button>
+          ) : demoMode ? (
+            <button type="button" className="btn-primary btn-sm" onClick={() => onStart('coordinator', 'Overview')}>
+              Open Demo <ArrowRight size={14} />
+            </button>
+          ) : (
+            <button type="button" className="btn-primary btn-sm" onClick={onSignIn}>
+              Sign in <ArrowRight size={14} />
+            </button>
+          )}
+          {authenticated && !demoMode && (
+            <button type="button" className="nav-ghost" onClick={onSignOut}>Sign out</button>
+          )}
         </nav>
       </header>
 
@@ -90,7 +121,7 @@ export function LandingPage({ onStart }: LandingPageProps) {
           transition={{ duration: 0.7, ease: 'easeOut' }}
         >
           <span className="hero-pill">
-            <Sparkles size={13} /> Winter Relief Logistics · Synthetic Demo
+            <Sparkles size={13} /> Winter Relief Logistics · {demoMode ? 'Synthetic Demo' : 'Secure Network'}
           </span>
           <h1 className="hero-title">
             Every Blanket
@@ -105,7 +136,7 @@ export function LandingPage({ onStart }: LandingPageProps) {
               className="btn-primary btn-lg"
               whileHover={prefersReduced ? undefined : { y: -2, scale: 1.02 }}
               whileTap={prefersReduced ? undefined : { scale: 0.98 }}
-              onClick={() => onStart('coordinator', 'Overview')}
+              onClick={() => onStart(demoMode ? 'coordinator' : undefined, 'Overview')}
             >
               Start Helping <ArrowRight size={17} />
             </motion.button>
@@ -121,7 +152,7 @@ export function LandingPage({ onStart }: LandingPageProps) {
           </div>
           <div className="hero-trust-strip">
             <span><ShieldCheck size={14} /> Verified inventory ledger</span>
-            <span><Users size={14} /> Role-based demo workspaces</span>
+            <span><Users size={14} /> {demoMode ? 'Role-based demo workspaces' : 'Role-based secure workspaces'}</span>
             <span><Truck size={14} /> Atomic pickup &amp; receipt flow</span>
           </div>
         </motion.div>
@@ -220,7 +251,7 @@ export function LandingPage({ onStart }: LandingPageProps) {
         </div>
       </section>
 
-      <section className="landing-section">
+      {demoMode && <section className="landing-section">
         <motion.div
           className="glass-card role-launch-band"
           initial={prefersReduced ? false : { opacity: 0, y: 18 }}
@@ -239,7 +270,7 @@ export function LandingPage({ onStart }: LandingPageProps) {
               <b>Coordinator</b>
               <small>Command overview, matching &amp; ledger</small>
             </button>
-            <button type="button" className="role-tile" onClick={() => onStart('coordinator', 'Collection Centre')}>
+            <button type="button" className="role-tile" onClick={() => onStart('collection-centre', 'Collection Centre')}>
               <span className="role-tile-icon amber"><PackageCheck size={20} /></span>
               <b>Collection Centre</b>
               <small>Register, verify &amp; inspect stock lots</small>
@@ -256,11 +287,47 @@ export function LandingPage({ onStart }: LandingPageProps) {
             </button>
           </div>
         </motion.div>
-      </section>
+      </section>}
+
+      {!demoMode && (
+        <section className="landing-section">
+          <div className="glass-card auth-status-card">
+            {!authConfigured ? (
+              <>
+                <h2>Secure sign-in is not configured</h2>
+                <p>Set the public Cognito user-pool and app-client IDs in the frontend build environment.</p>
+              </>
+            ) : authenticated && !hasRole ? (
+              <>
+                <h2>Your account is awaiting a workspace role</h2>
+                <p>An administrator must assign exactly one role before this account can access relief data.</p>
+                <button type="button" className="btn-glass btn-sm" onClick={onSignOut}>Sign out</button>
+              </>
+            ) : authenticated ? (
+              <>
+                <h2>Your secure workspace is ready</h2>
+                <p>Continue to your assigned workspace. Permissions are enforced by the API.</p>
+                <button type="button" className="btn-primary btn-sm" onClick={() => onStart()}>Open workspace</button>
+              </>
+            ) : (
+              <>
+                <h2>Access the relief network</h2>
+                <p>Create an account or sign in. A network administrator assigns your role after email verification.</p>
+                <button type="button" className="btn-primary btn-sm" onClick={onSignIn}>Sign in or create account</button>
+              </>
+            )}
+            {authError && <p className="winter-alert error" role="alert">{authError}</p>}
+          </div>
+        </section>
+      )}
 
       <footer className="landing-footer">
         <BrandLogo compact onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })} />
-        <span>Get warmth where it's needed. · Synthetic demo data — no live relief operations</span>
+        <span>
+          {demoMode
+            ? "Get warmth where it's needed. · Synthetic demo data — no live relief operations"
+            : "Get warmth where it's needed. · Authenticated relief network"}
+        </span>
       </footer>
     </div>
   );

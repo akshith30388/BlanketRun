@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
 
 import boto3
 import pytest
@@ -13,6 +14,7 @@ TABLES = {
     'deliveries': 'deliveryId',
     'allocations': 'allocationId',
     'audit-events': 'eventId',
+    'organization-mappings': 'userSub',
 }
 TOKENS = {
     'coordinator': 'coordinator-demo',
@@ -130,10 +132,20 @@ def test_allocation_idempotency_replay_and_conflict(aws):
     assert (inv['physicalQty'], inv['reservedQty'], inv['availableQty']) == (50, 20, 30)
 
 
-def test_parallel_allocations_never_oversell_inventory(aws):
+def test_parallel_allocations_never_oversell_inventory(aws, monkeypatch):
     lot = make_verified_lot(qty=20)
     r1 = make_req('hope', qty=20)
     r2 = make_req('haven', qty=20)
+    transaction_barrier = Barrier(6)
+    transaction_lock = Lock()
+    transact = api.db().meta.client.transact_write_items
+
+    def serialize_transactions(**kwargs):
+        transaction_barrier.wait()
+        with transaction_lock:
+            return transact(**kwargs)
+
+    monkeypatch.setattr(api.db().meta.client, 'transact_write_items', serialize_transactions)
 
     def try_alloc(idx):
         rid = r1 if idx % 2 == 0 else r2
